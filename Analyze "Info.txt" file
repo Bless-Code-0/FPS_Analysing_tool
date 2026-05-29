@@ -1,0 +1,210 @@
+# Analyze "Info.txt" file from Ubuntu system
+
+#!/usr/bin/env bash
+# =============================================================================
+# Info_analysis.sh  -  FPS analysis + Excel + PNGs (Ubuntu-compatible)
+# =============================================================================
+
+set -euo pipefail
+
+echo "FPS INFO Analyzer (Ubuntu version)"
+echo "----------------------------------------"
+
+# ────────────────────────────────────────────────────────────────
+# Fix NumPy + matplotlib compatibility
+# ────────────────────────────────────────────────────────────────
+
+echo "Preparing environment..."
+
+# Force NumPy < 2 for old matplotlib compatibility
+python3 -m pip install --user --quiet --force-reinstall "numpy<2" || true
+
+# Install/ensure packages
+for pkg in pandas matplotlib openpyxl; do
+    python3 -c "import $pkg" 2>/dev/null || {
+        echo "Installing $pkg (--user)..."
+        python3 -m pip install --user "$pkg"
+    }
+done
+
+echo "Environment ready."
+echo ""
+
+# ────────────────────────────────────────────────────────────────
+# Get base folder (with validation to prevent empty input)
+# ────────────────────────────────────────────────────────────────
+
+if [ $# -eq 0 ]; then
+    echo "Enter base folder path (contains subfolders with INFO*.txt):"
+    read -r BASE_FOLDER
+    while [ -z "$BASE_FOLDER" ] || [ ! -d "$BASE_FOLDER" ]; do
+        if [ -z "$BASE_FOLDER" ]; then
+            echo "Path cannot be empty. Please enter again:"
+        else
+            echo "Invalid directory: $BASE_FOLDER. Please enter a valid path:"
+        fi
+        read -r BASE_FOLDER
+    done
+else
+    BASE_FOLDER="$1"
+fi
+
+BASE_FOLDER="${BASE_FOLDER%/}"
+
+echo ""
+echo "Analyzing: $BASE_FOLDER"
+echo ""
+
+# ────────────────────────────────────────────────────────────────
+# Embedded Python code
+# ────────────────────────────────────────────────────────────────
+
+python3 - "$BASE_FOLDER" << 'END_PYTHON'
+
+import os
+import re
+import sys
+import traceback
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from openpyxl import Workbook
+from openpyxl.styles import NamedStyle
+
+base = sys.argv[1]
+print(f"Base: {base}")
+
+# Find valid subfolders
+valid_folders = []
+for item in os.listdir(base):
+    p = os.path.join(base, item)
+    if not os.path.isdir(p): continue
+    for f in os.listdir(p):
+        if f.lower().startswith("info") and f.lower().endswith(".txt"):
+            valid_folders.append(p)
+            print(f"  Found INFO*.txt in: {item}")
+            break
+
+print(f"\nFound {len(valid_folders)} folders")
+
+all_data = []
+folder_dict = {}
+
+for idx, path in enumerate(valid_folders, 1):
+    name = os.path.basename(path)
+    txt = next((f for f in os.listdir(path) if f.lower().startswith('info') and f.lower().endswith('.txt')), None)
+    if not txt: continue
+
+    with open(os.path.join(path, txt), encoding='utf-8', errors='replace') as f:
+        rows = []
+        for ln, line in enumerate(f, 1):
+            line = line.strip()
+            if not line: continue
+
+            mi = re.search(r'Input\s+fps\s*[:=]\s*([\d.]+)', line, re.I)
+            mo = re.search(r'Output\s+fps\s*[:=]\s*([\d.]+)', line, re.I)
+            if mi and mo:
+                try:
+                    i = float(mi.group(1))
+                    o = float(mo.group(1))
+                    dt = re.search(r'\[?(\d{4}-\d{2}-\d{2})[ T]*(\d{2}:\d{2}:\d{2})', line)
+                    d = dt.group(1) if dt else ''
+                    t = dt.group(2) if dt else f'L{ln:04d}'
+                    rows.append([idx, name, d, t, i, o])
+                    all_data.append([idx, name, d, t, i, o])
+                except:
+                    pass
+
+    if rows:
+        folder_dict[idx] = rows
+        print(f"  {name}: {len(rows)} entries")
+
+        # Plot individual folder
+        df = pd.DataFrame(rows, columns=['FID','Name','Date','Time','Input','Output'])
+        df['dt'] = pd.to_datetime(df['Date'] + ' ' + df['Time'], errors='coerce')
+        df = df.dropna(subset=['dt']).sort_values('dt').reset_index(drop=True)
+        df['Entry'] = range(1, len(df)+1)
+
+        fig, axes = plt.subplots(2,2,figsize=(14,9))
+        fig.suptitle(name[:60])
+
+        axes[0,0].scatter(df['Input'], df['Output'], s=30, alpha=0.7)
+        axes[0,0].set_title('Input vs Output FPS')
+        axes[0,0].grid(True, alpha=0.3)
+
+        axes[0,1].plot(df['Entry'], df['Input'], marker='o', ms=4)
+        axes[0,1].set_title('Input FPS Trend')
+        axes[0,1].grid(True, alpha=0.3)
+
+        axes[1,0].plot(df['Entry'], df['Output'], marker='s', ms=4, color='orange')
+        axes[1,0].set_title('Output FPS Trend')
+        axes[1,0].grid(True, alpha=0.3)
+
+        axes[1,1].axis('off')
+        stats = f"Entries: {len(df)}\nInput avg: {df['Input'].mean():.2f}\nOutput avg: {df['Output'].mean():.2f}"
+        axes[1,1].text(0.05, 0.95, stats, va='top', family='monospace')
+
+        plt.tight_layout()
+        safe_name = re.sub(r'[^a-zA-Z0-9_-]', '_', name)[:25]
+        png = os.path.join(base, f"F{idx}_{safe_name}.png")
+        plt.savefig(png, dpi=180, bbox_inches='tight')
+        plt.close(fig)
+        print(f"  PNG: {os.path.basename(png)}")
+
+# ── Excel part ────────────────────────────────────────────────────────
+print("\nStarting Excel creation...")
+
+try:
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    date_style = NamedStyle(name="date", number_format="YYYY-MM-DD")
+    time_style = NamedStyle(name="time", number_format="HH:MM:SS")
+    wb.add_named_style(date_style)
+    wb.add_named_style(time_style)
+
+    sum_ws = wb.create_sheet("Summary")
+    sum_ws.append(["ID", "Folder", "Entries", "Avg Input", "Avg Output"])
+
+    for fid, data in folder_dict.items():
+        name = data[0][1]
+        safe = re.sub(r'[^a-zA-Z0-9_-]', '_', name)[:25]
+
+        ws = wb.create_sheet(f"F{fid}_{safe}")
+        ws.append(["Date","Time","Input","Output"])
+
+        for row in data:
+            ws.append(row[2:])  # Date, Time, Input, Output
+
+        for r in range(2, ws.max_row+1):
+            if ws.cell(r,1).value: ws.cell(r,1).style = date_style
+            if ws.cell(r,2).value: ws.cell(r,2).style = time_style
+            ws.cell(r,3).number_format = '0.00'
+            ws.cell(r,4).number_format = '0.00'
+
+        # FIXED: use column names for pandas
+        df = pd.DataFrame(data, columns=['FID','Name','Date','Time','Input','Output'])
+        avg_in  = f"{df['Input'].mean():.2f}" if not df.empty else "0.00"
+        avg_out = f"{df['Output'].mean():.2f}" if not df.empty else "0.00"
+
+        sum_ws.append([fid, name, len(data), avg_in, avg_out])
+
+    out_excel = os.path.join(base, "FPS_Report_All.xlsx")
+    wb.save(out_excel)
+    print(f"Excel created successfully → {out_excel}")
+
+except Exception as e:
+    print("Excel creation FAILED")
+    print("Error type:", type(e).__name__)
+    print("Error message:", str(e))
+    print("Full traceback:")
+    print(traceback.format_exc())
+    print("\nGraphs were created, but Excel failed. Check permissions or disk space.")
+
+print("\nDone.")
+END_PYTHON
+
+echo ""
+echo "Finished."
+echo ""
